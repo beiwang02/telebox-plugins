@@ -132,7 +132,9 @@ export class HbPlugin extends Plugin {
   listenMessageHandler = async (msg: Api.Message) => {
     if (!this.arrivals.has(msg)) this.arrivals.set(msg, Date.now());
     this.rememberPreparation(msg);
-    if (!this.matches(msg) || this.queued >= 20) return;
+    if (this.queued >= 20 || this.isPaused() || !msg.client || !msg.chatId) return;
+    const key = `${msg.chatId}:${msg.id}`;
+    if (this.state.seen[key] || !this.matches(msg) || !msg.replyMarkup) return;
     this.queued++;
     try { await this.receive(msg); }
     catch { this.recent = "本地存储或处理异常，未自动重试"; console.error("[hb] processing-failed"); }
@@ -143,7 +145,11 @@ export class HbPlugin extends Plugin {
     const key = `${msg.chatId}:${msg.id}`;
     const client = msg.client;
     if (!client) return;
+    const queuedAt = Date.now();
+    let queueMs = 0;
+    let saveMs = 0;
     const data = await this.serial(async () => {
+      queueMs = Date.now() - queuedAt;
       const rule = this.matches(msg);
       if (!rule || epoch !== this.epoch || this.state.seen[key] || this.isPaused()) return;
       const choices = buttonsOf(msg).filter(b => b.data?.length && (rule.buttons.length ? rule.buttons.includes(b.text) : claimLabel(b.text) || this.contextualClaim(msg)));
@@ -154,7 +160,9 @@ export class HbPlugin extends Plugin {
       // 同一消息先持久化占位，重启时也不会重放结果未知的回调。
       const seen = Object.fromEntries(entries);
       seen[key] = now;
+      const saveStarted = Date.now();
       await this.save({ ...this.state, seen });
+      saveMs = Date.now() - saveStarted;
       return choices[0].data;
     });
     if (!data || !this.matches(msg) || epoch !== this.epoch || this.isPaused()) return;
@@ -162,7 +170,7 @@ export class HbPlugin extends Plugin {
     const localMs = submittedAt - (this.arrivals.get(msg) || submittedAt);
     try {
       await client.invoke(new Api.messages.GetBotCallbackAnswer({ peer: msg.peerId, msgId: msg.id, data }));
-      this.recent = `回调已返回，本地提交 ${localMs}ms，RPC ${Date.now() - submittedAt}ms`;
+      this.recent = `回调已返回，本地提交 ${localMs}ms（排队 ${queueMs}ms，写盘 ${saveMs}ms），RPC ${Date.now() - submittedAt}ms`;
     } catch (e) {
       const err = e as { seconds?: number; errorMessage?: string; message?: string };
       const label = String(err.errorMessage || err.message || "");
