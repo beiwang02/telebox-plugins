@@ -55,6 +55,7 @@ export class HbPlugin extends Plugin {
   listenMessageHandlerIgnoreEdited = false;
   private state: State = { version: 2, rules: {}, seen: {}, pausedUntil: 0 };
   private tail: Promise<unknown> = Promise.resolve();
+  private managementTail: Promise<unknown> = Promise.resolve();
   private signal?: AbortSignal;
   private active = false;
   private queued = 0;
@@ -210,52 +211,63 @@ export class HbPlugin extends Plugin {
       await msg.edit({ text: prompt, parseMode: "html" });
       return;
     }
-    if (["bind", "off", "unbind"].includes(command)) { this.epoch++; this.preparations.clear(); }
-    // 串行化状态更新，不等待 Telegram 编辑管理回复。
-    const reply = await this.serial(async () => {
-      if (command === "bind" && username) {
-        let bot;
-        try { bot = await msg.client!.getEntity(username.startsWith("@") ? username : `@${username}`); }
-        catch { return "无法解析这个用户名，原绑定未改变。请确认 Bot 用户名有效。"; }
-        if (!(bot instanceof Api.User) || !bot.bot) { return "目标不是 Bot，原绑定未改变。"; }
-        const next = this.copy();
-        // 添加/重绑立即开启，只更新这个 Bot，不覆盖其它绑定，也不清除防重复记录。
-        next.rules[bot.id.toString()] = { bot: bot.id.toString(), label: bot.username ? `@${bot.username}` : (bot.firstName || "Bot"), buttons: args.length ? [args.join(" ")] : [], enabled: true, since: Math.floor(Date.now() / 1000), owner: me.id.toString() };
-        await this.save(next);
-        return `✅ 已绑定并开启 <b>${esc(next.rules[bot.id.toString()].label)}</b>\n发送 <code>${esc(getPrefixes()[0] || ".")}hb list</code> 查看和管理。`;
-      }
+    // 管理命令保持原顺序，但网络查询不能占用领取所需的写盘队列。
+    const task = this.managementTail.then(async () => {
+      if (!this.live()) return;
       if (command === "inspect") {
         const target = await msg.getReplyMessage();
         if (!(target instanceof Api.Message)) { return "inspect 需要回复一条消息；绑定不需要回复。"; }
         return buttonsOf(target).slice(0, 20).map(b => `${esc(b.text.slice(0, 100))} — ${esc(b.kind)}（${b.data ? "回调" : "不执行"}）`).join("\n") || "没有 inline 按钮；未执行任何点击。";
       }
-      if (command === "status") {
-        const wait = Math.max(0, Math.ceil((Math.max(this.state.pausedUntil, this.floodUntil) - Date.now()) / 1000));
-        return `📋 <b>回调查看</b>\n最近回调：${esc(this.recent)}\n限流等待：${wait} 秒`;
+      let bot: Api.User | undefined;
+      if (command === "bind" && username) {
+        let entity;
+        try { entity = await msg.client!.getEntity(username.startsWith("@") ? username : `@${username}`); }
+        catch { return "无法解析这个用户名，原绑定未改变。请确认 Bot 用户名有效。"; }
+        if (!(entity instanceof Api.User) || !entity.bot) return "目标不是 Bot，原绑定未改变。";
+        bot = entity;
       }
-      const entries = Object.entries(this.state.rules).filter(([, r]) => r.owner === me.id.toString()).sort(([a], [b]) => a.localeCompare(b));
-      if (command === "list") {
-        const rows = entries.map(([, r], i) => `${i + 1}. ${esc(r.label)} · ${r.enabled ? "🟢 开启" : "⏸ 已暂停"}`).join("\n");
-        return `🧧 <b>红包管理</b>\n${rows || "暂无绑定"}\n\n<code>${c} on [编号]</code> - 开启绑定\n<code>${c} off [编号]</code> - 暂停绑定\n<code>${c} del [编号]</code> - 删除绑定\n编号以最新 list 为准；不带编号则操作全部。`;
-      }
-      if (!["on", "off", "unbind"].includes(command)) { return help(); }
-      if (!entries.length) { return `尚未绑定 Bot。${prompt}`; }
-      const selector = args.shift();
-      let selected = entries;
-      if (selector) {
-        const index = /^\d+$/.test(selector) ? Number(selector) - 1 : -1;
-        if (!Number.isSafeInteger(index) || index < 0 || index >= entries.length || args.length) { return `编号无效，请先发送 <code>${c} list</code> 查看。`; }
-        selected = [entries[index]];
-      }
-      const next = this.copy();
-      for (const [id] of selected) {
-        if (command === "unbind") delete next.rules[id];
-        else { next.rules[id].enabled = command === "on"; if (command === "on") next.rules[id].since = Math.floor(Date.now() / 1000) + 1; }
-      }
-      await this.save(next);
-      return `${command === "unbind" ? "🗑 已删除" : command === "on" ? "🟢 已开启" : "⏸ 已暂停"}：${selected.map(([, r]) => esc(r.label)).join("、")}\n<code>${c} list</code> 查看最新列表。`;
+      if (!this.live()) return;
+      if (["bind", "off", "unbind"].includes(command)) { this.epoch++; this.preparations.clear(); }
+      return this.serial(async () => {
+        if (!this.live()) return;
+        if (bot) {
+          const next = this.copy();
+          // 添加/重绑立即开启，只更新这个 Bot，不覆盖其它绑定，也不清除防重复记录。
+          next.rules[bot.id.toString()] = { bot: bot.id.toString(), label: bot.username ? `@${bot.username}` : (bot.firstName || "Bot"), buttons: args.length ? [args.join(" ")] : [], enabled: true, since: Math.floor(Date.now() / 1000), owner: me.id.toString() };
+          await this.save(next);
+          return `✅ 已绑定并开启 <b>${esc(next.rules[bot.id.toString()].label)}</b>\n发送 <code>${esc(getPrefixes()[0] || ".")}hb list</code> 查看和管理。`;
+        }
+        if (command === "status") {
+          const wait = Math.max(0, Math.ceil((Math.max(this.state.pausedUntil, this.floodUntil) - Date.now()) / 1000));
+          return `📋 <b>回调查看</b>\n最近回调：${esc(this.recent)}\n限流等待：${wait} 秒`;
+        }
+        const entries = Object.entries(this.state.rules).filter(([, r]) => r.owner === me.id.toString()).sort(([a], [b]) => a.localeCompare(b));
+        if (command === "list") {
+          const rows = entries.map(([, r], i) => `${i + 1}. ${esc(r.label)} · ${r.enabled ? "🟢 开启" : "⏸ 已暂停"}`).join("\n");
+          return `🧧 <b>红包管理</b>\n${rows || "暂无绑定"}\n\n<code>${c} on [编号]</code> - 开启绑定\n<code>${c} off [编号]</code> - 暂停绑定\n<code>${c} del [编号]</code> - 删除绑定\n编号以最新 list 为准；不带编号则操作全部。`;
+        }
+        if (!["on", "off", "unbind"].includes(command)) { return help(); }
+        if (!entries.length) { return `尚未绑定 Bot。${prompt}`; }
+        const selector = args.shift();
+        let selected = entries;
+        if (selector) {
+          const index = /^\d+$/.test(selector) ? Number(selector) - 1 : -1;
+          if (!Number.isSafeInteger(index) || index < 0 || index >= entries.length || args.length) { return `编号无效，请先发送 <code>${c} list</code> 查看。`; }
+          selected = [entries[index]];
+        }
+        const next = this.copy();
+        for (const [id] of selected) {
+          if (command === "unbind") delete next.rules[id];
+          else { next.rules[id].enabled = command === "on"; if (command === "on") next.rules[id].since = Math.floor(Date.now() / 1000) + 1; }
+        }
+        await this.save(next);
+        return `${command === "unbind" ? "🗑 已删除" : command === "on" ? "🟢 已开启" : "⏸ 已暂停"}：${selected.map(([, r]) => esc(r.label)).join("、")}\n<code>${c} list</code> 查看最新列表。`;
+      });
     });
-    if (this.live()) await msg.edit({ text: reply, parseMode: "html" });
+    this.managementTail = task.catch(() => undefined);
+    const reply = await task;
+    if (reply !== undefined && this.live()) await msg.edit({ text: reply, parseMode: "html" });
   } };
 }
 export default new HbPlugin();
