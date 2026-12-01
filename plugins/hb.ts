@@ -113,7 +113,7 @@ export class HbPlugin extends Plugin {
   /** 同目录临时文件 + rename 原子替换；写入失败时绝不继续提交领取回调。 */
   private async save(next: State) {
     const tmp = path.join(root, `.${randomUUID()}.tmp`);
-    try { await fs.writeFile(tmp, JSON.stringify(next, null, 2), { mode: 0o600, flag: "wx" }); await fs.rename(tmp, path.join(root, "state.json")); this.state = next; }
+    try { await fs.writeFile(tmp, JSON.stringify(next), { mode: 0o600, flag: "wx" }); await fs.rename(tmp, path.join(root, "state.json")); this.state = next; }
     catch (error) { await fs.unlink(tmp).catch(() => undefined); throw error; }
   }
   private copy(): State { return JSON.parse(JSON.stringify(this.state)); }
@@ -137,15 +137,12 @@ export class HbPlugin extends Plugin {
     const key = `${msg.chatId}:${msg.id}`;
     if (this.state.seen[key] || !this.matches(msg) || !msg.replyMarkup) return;
     this.queued++;
-    try { await this.receive(msg); }
+    try { await this.receive(msg, key, msg.client); }
     catch { this.recent = "本地存储或处理异常，未自动重试"; console.error("[hb] processing-failed"); }
     finally { this.queued--; }
   };
-  private async receive(msg: Api.Message) {
+  private async receive(msg: Api.Message, key: string, client: NonNullable<Api.Message["client"]>) {
     const epoch = this.epoch;
-    const key = `${msg.chatId}:${msg.id}`;
-    const client = msg.client;
-    if (!client) return;
     const queuedAt = Date.now();
     let queueMs = 0;
     let saveMs = 0;
@@ -156,10 +153,16 @@ export class HbPlugin extends Plugin {
       const choices = buttonsOf(msg).filter(b => b.data?.length && (rule.buttons.length ? rule.buttons.includes(b.text) : claimLabel(b.text) || this.contextualClaim(msg)));
       if (choices.length !== 1) return;
       const now = Date.now();
-      const entries = Object.entries(this.state.seen).filter(([, ts]) => now - ts < 7 * 86400000);
-      if (entries.length >= 10000) { this.recent = "去重记录已达上限，暂停提交"; return; }
+      // 一次遍历保留未过期记录，避免为每条记录分配临时键值对。
+      const seen: State["seen"] = {};
+      let count = 0;
+      for (const id of Object.keys(this.state.seen)) {
+        const ts = this.state.seen[id];
+        if (now - ts >= 7 * 86400000) continue;
+        seen[id] = ts;
+        if (++count >= 10000) { this.recent = "去重记录已达上限，暂停提交"; return; }
+      }
       // 同一消息先持久化占位，重启时也不会重放结果未知的回调。
-      const seen = Object.fromEntries(entries);
       seen[key] = now;
       const saveStarted = Date.now();
       await this.save({ ...this.state, seen });
