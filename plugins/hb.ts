@@ -113,7 +113,7 @@ export class HbPlugin extends Plugin {
   private async save(next: State) {
     const tmp = path.join(root, `.${randomUUID()}.tmp`);
     try { await fs.writeFile(tmp, JSON.stringify(next, null, 2), { mode: 0o600, flag: "wx" }); await fs.rename(tmp, path.join(root, "state.json")); this.state = next; }
-    finally { await fs.unlink(tmp).catch(() => undefined); }
+    catch (error) { await fs.unlink(tmp).catch(() => undefined); throw error; }
   }
   private copy(): State { return JSON.parse(JSON.stringify(this.state)); }
   /**
@@ -148,13 +148,13 @@ export class HbPlugin extends Plugin {
       if (!rule || epoch !== this.epoch || this.state.seen[key] || this.isPaused()) return;
       const choices = buttonsOf(msg).filter(b => b.data?.length && (rule.buttons.length ? rule.buttons.includes(b.text) : claimLabel(b.text) || this.contextualClaim(msg)));
       if (choices.length !== 1) return;
-      const next = this.copy();
       const now = Date.now();
-      next.seen = Object.fromEntries(Object.entries(next.seen).filter(([, ts]) => now - ts < 7 * 86400000));
-      if (Object.keys(next.seen).length >= 10000) { this.recent = "去重记录已达上限，暂停提交"; return; }
+      const entries = Object.entries(this.state.seen).filter(([, ts]) => now - ts < 7 * 86400000);
+      if (entries.length >= 10000) { this.recent = "去重记录已达上限，暂停提交"; return; }
       // 同一消息先持久化占位，重启时也不会重放结果未知的回调。
-      next.seen[key] = now;
-      await this.save(next);
+      const seen = Object.fromEntries(entries);
+      seen[key] = now;
+      await this.save({ ...this.state, seen });
       return choices[0].data;
     });
     if (!data || !this.matches(msg) || epoch !== this.epoch || this.isPaused()) return;
@@ -203,41 +203,40 @@ export class HbPlugin extends Plugin {
       return;
     }
     if (["bind", "off", "unbind"].includes(command)) { this.epoch++; this.preparations.clear(); }
-    await this.serial(async () => {
-      const respond = (text: string) => msg.edit({ text, parseMode: "html" });
+    // 串行化状态更新，不等待 Telegram 编辑管理回复。
+    const reply = await this.serial(async () => {
       if (command === "bind" && username) {
         let bot;
         try { bot = await msg.client!.getEntity(username.startsWith("@") ? username : `@${username}`); }
-        catch { await respond("无法解析这个用户名，原绑定未改变。请确认 Bot 用户名有效。"); return; }
-        if (!(bot instanceof Api.User) || !bot.bot) { await respond("目标不是 Bot，原绑定未改变。"); return; }
+        catch { return "无法解析这个用户名，原绑定未改变。请确认 Bot 用户名有效。"; }
+        if (!(bot instanceof Api.User) || !bot.bot) { return "目标不是 Bot，原绑定未改变。"; }
         const next = this.copy();
         // 添加/重绑立即开启，只更新这个 Bot，不覆盖其它绑定，也不清除防重复记录。
         next.rules[bot.id.toString()] = { bot: bot.id.toString(), label: bot.username ? `@${bot.username}` : (bot.firstName || "Bot"), buttons: args.length ? [args.join(" ")] : [], enabled: true, since: Math.floor(Date.now() / 1000), owner: me.id.toString() };
         await this.save(next);
-        await respond(`✅ 已绑定并开启 <b>${esc(next.rules[bot.id.toString()].label)}</b>\n发送 <code>${esc(getPrefixes()[0] || ".")}hb list</code> 查看和管理。`); return;
+        return `✅ 已绑定并开启 <b>${esc(next.rules[bot.id.toString()].label)}</b>\n发送 <code>${esc(getPrefixes()[0] || ".")}hb list</code> 查看和管理。`;
       }
       if (command === "inspect") {
         const target = await msg.getReplyMessage();
-        if (!(target instanceof Api.Message)) { await respond("inspect 需要回复一条消息；绑定不需要回复。"); return; }
-        await respond(buttonsOf(target).slice(0, 20).map(b => `${esc(b.text.slice(0, 100))} — ${esc(b.kind)}（${b.data ? "回调" : "不执行"}）`).join("\n") || "没有 inline 按钮；未执行任何点击。"); return;
+        if (!(target instanceof Api.Message)) { return "inspect 需要回复一条消息；绑定不需要回复。"; }
+        return buttonsOf(target).slice(0, 20).map(b => `${esc(b.text.slice(0, 100))} — ${esc(b.kind)}（${b.data ? "回调" : "不执行"}）`).join("\n") || "没有 inline 按钮；未执行任何点击。";
       }
       if (command === "status") {
         const wait = Math.max(0, Math.ceil((Math.max(this.state.pausedUntil, this.floodUntil) - Date.now()) / 1000));
-        await respond(`📋 <b>回调查看</b>\n最近回调：${esc(this.recent)}\n限流等待：${wait} 秒`);
-        return;
+        return `📋 <b>回调查看</b>\n最近回调：${esc(this.recent)}\n限流等待：${wait} 秒`;
       }
       const entries = Object.entries(this.state.rules).filter(([, r]) => r.owner === me.id.toString()).sort(([a], [b]) => a.localeCompare(b));
       if (command === "list") {
         const rows = entries.map(([, r], i) => `${i + 1}. ${esc(r.label)} · ${r.enabled ? "🟢 开启" : "⏸ 已暂停"}`).join("\n");
-        await respond(`🧧 <b>红包管理</b>\n${rows || "暂无绑定"}\n\n<code>${c} on [编号]</code> - 开启绑定\n<code>${c} off [编号]</code> - 暂停绑定\n<code>${c} del [编号]</code> - 删除绑定\n编号以最新 list 为准；不带编号则操作全部。`); return;
+        return `🧧 <b>红包管理</b>\n${rows || "暂无绑定"}\n\n<code>${c} on [编号]</code> - 开启绑定\n<code>${c} off [编号]</code> - 暂停绑定\n<code>${c} del [编号]</code> - 删除绑定\n编号以最新 list 为准；不带编号则操作全部。`;
       }
-      if (!["on", "off", "unbind"].includes(command)) { await respond(help()); return; }
-      if (!entries.length) { await respond(`尚未绑定 Bot。${prompt}`); return; }
+      if (!["on", "off", "unbind"].includes(command)) { return help(); }
+      if (!entries.length) { return `尚未绑定 Bot。${prompt}`; }
       const selector = args.shift();
       let selected = entries;
       if (selector) {
         const index = /^\d+$/.test(selector) ? Number(selector) - 1 : -1;
-        if (!Number.isSafeInteger(index) || index < 0 || index >= entries.length || args.length) { await respond(`编号无效，请先发送 <code>${c} list</code> 查看。`); return; }
+        if (!Number.isSafeInteger(index) || index < 0 || index >= entries.length || args.length) { return `编号无效，请先发送 <code>${c} list</code> 查看。`; }
         selected = [entries[index]];
       }
       const next = this.copy();
@@ -246,8 +245,9 @@ export class HbPlugin extends Plugin {
         else { next.rules[id].enabled = command === "on"; if (command === "on") next.rules[id].since = Math.floor(Date.now() / 1000) + 1; }
       }
       await this.save(next);
-      await respond(`${command === "unbind" ? "🗑 已删除" : command === "on" ? "🟢 已开启" : "⏸ 已暂停"}：${selected.map(([, r]) => esc(r.label)).join("、")}\n<code>${c} list</code> 查看最新列表。`);
+      return `${command === "unbind" ? "🗑 已删除" : command === "on" ? "🟢 已开启" : "⏸ 已暂停"}：${selected.map(([, r]) => esc(r.label)).join("、")}\n<code>${c} list</code> 查看最新列表。`;
     });
+    if (this.live()) await msg.edit({ text: reply, parseMode: "html" });
   } };
 }
 export default new HbPlugin();
