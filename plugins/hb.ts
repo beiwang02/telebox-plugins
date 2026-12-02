@@ -64,10 +64,10 @@ export class HbPlugin extends Plugin {
   private owner = "";
   private epoch = 0;
   private preparations = new Map<string, { bot: string; at: number; id: number }>();
-  private contextualClaim(msg: Api.Message) {
+  private contextualClaim(msg: Api.Message, readButtons: () => Button[] = () => buttonsOf(msg)) {
     const p = this.preparations.get(msg.chatId?.toString() || "");
     if (!p || p.bot !== msg.senderId?.toString() || Date.now() - p.at > 15000 || msg.id <= p.id || msg.message || !msg.photo) return false;
-    const bs = buttonsOf(msg);
+    const bs = readButtons();
     return bs.length === 1 && !!bs[0].data?.length;
   }
   private floodUntil = 0;
@@ -122,11 +122,11 @@ export class HbPlugin extends Plugin {
    * viaBotId 是 inline 内容提供者，不是真实发送者，不能用它替代 senderId 校验。
    * 转发及 inline 代发一律跳过；年龄按原始发送时间计算，不因编辑而重新变年轻。
    */
-  private matches(msg: Api.Message): Rule | undefined {
+  private matches(msg: Api.Message, readButtons?: () => Button[]): Rule | undefined {
     if (!this.live() || msg.out || msg.fwdFrom || msg.viaBotId || !msg.chatId || !msg.senderId || !(msg.fromId instanceof Api.PeerUser)) return;
     const r = this.state.rules[msg.senderId.toString()];
     const age = Date.now() / 1000 - Number(msg.date);
-    if (!r?.enabled || !this.owner || r.owner !== this.owner || Number(msg.date) < r.since || r.bot !== msg.senderId.toString() || !Number.isFinite(age) || age < -10 || age > 120 || (!packet(msg.message || "") && !this.contextualClaim(msg)) || ended(msg.message || "")) return;
+    if (!r?.enabled || !this.owner || r.owner !== this.owner || Number(msg.date) < r.since || r.bot !== msg.senderId.toString() || !Number.isFinite(age) || age < -10 || age > 120 || (!packet(msg.message || "") && !this.contextualClaim(msg, readButtons)) || ended(msg.message || "")) return;
     return r;
   }
   /** 新建与编辑走相同流水线；队列最多保留 20 个任务，积压时丢弃而非突发补抢。 */
@@ -135,7 +135,7 @@ export class HbPlugin extends Plugin {
     this.rememberPreparation(msg);
     if (this.queued >= 20 || this.isPaused() || !msg.client || !msg.chatId) return;
     const key = `${msg.chatId}:${msg.id}`;
-    if (this.state.seen[key] || !this.matches(msg) || !msg.replyMarkup) return;
+    if (this.state.seen[key] || !msg.replyMarkup || !this.matches(msg)) return;
     this.queued++;
     try { await this.receive(msg, key, msg.client); }
     catch { this.recent = "本地存储或处理异常，未自动重试"; console.error("[hb] processing-failed"); }
@@ -148,9 +148,14 @@ export class HbPlugin extends Plugin {
     let saveMs = 0;
     const data = await this.serial(async () => {
       queueMs = Date.now() - queuedAt;
-      const rule = this.matches(msg);
-      if (!rule || epoch !== this.epoch || this.state.seen[key] || this.isPaused()) return;
-      const choices = buttonsOf(msg).filter(b => b.data?.length && (rule.buttons.length ? rule.buttons.includes(b.text) : claimLabel(b.text) || this.contextualClaim(msg)));
+      if (epoch !== this.epoch || this.state.seen[key] || this.isPaused()) return;
+      // 同步识别阶段只解析一次键盘；写盘后仍重新检查消息与绑定。
+      let buttons: Button[] | undefined;
+      const readButtons = () => buttons ??= buttonsOf(msg);
+      const rule = this.matches(msg, readButtons);
+      if (!rule) return;
+      let contextual: boolean | undefined;
+      const choices = readButtons().filter(b => b.data?.length && (rule.buttons.length ? rule.buttons.includes(b.text) : claimLabel(b.text) || (contextual ??= this.contextualClaim(msg, readButtons))));
       if (choices.length !== 1) return;
       const now = Date.now();
       // 一次遍历保留未过期记录，避免为每条记录分配临时键值对。
